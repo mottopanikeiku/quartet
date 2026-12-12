@@ -13,10 +13,11 @@ checkpoint, and two experiments cannot be mixed in one artifact.
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import re
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,14 @@ from quartet.configs import DEFAULT_CONFIGS, DEFAULT_WORKLOADS, Workload
 from quartet.errors import ProtocolError
 from quartet.hardware import HARDWARE_EXPECTATIONS
 from quartet.tooling.artifacts import strict_json_dumps, strict_json_loads, write_bytes_atomic
+from quartet.validation import (
+    exact_bool,
+    exact_fields,
+    exact_int,
+    finite_float,
+    nonblank_string,
+    optional_finite_float,
+)
 
 RUN_ID_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RUNNERS = ("modal", "local")
@@ -36,6 +45,9 @@ REP_MS = 100
 QUANTILES = (0.2, 0.5, 0.8)
 ATOL = 1e-2
 RTOL = 1e-2
+NONFINITE_OUTPUT = "non-finite output"
+OUTSIDE_TOLERANCE = "outside unchanged atol=rtol=1e-2 tolerance"
+INVALID_TIMING = "non-positive or non-finite timing"
 PLAN_PATH = "docs/action-expansion.md"
 # Fields a resumed checkpoint must match exactly. Sessions, rows, selections and
 # durations accumulate; everything here identifies one experiment.
@@ -43,6 +55,7 @@ IDENTITY_FIELDS = (
     "run",
     "pilot",
     "plan_commit",
+    "source_commit",
     "hardware",
     "software",
     "precision",
@@ -51,6 +64,24 @@ IDENTITY_FIELDS = (
 )
 _HEX40 = re.compile(r"[0-9a-f]{40}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_FP16_MAX = 65_504
+_FP32_EPS = 2.0**-23
+_ROW_FIELDS = (
+    "workload_key",
+    "workload",
+    "bank",
+    "family",
+    "config_key",
+    "config",
+    "correct",
+    "error",
+    "p20_ms",
+    "median_ms",
+    "p80_ms",
+    "max_abs_error",
+    "compile_seconds",
+    "timing_seconds",
+)
 
 Measure = Callable[[int, int, Workload, frozenset[str] | None], list[dict[str, Any]]]
 
@@ -168,7 +199,7 @@ def timing_order(
     return ["torch", *keys]
 
 
-def select_finalists(rows: Sequence[Mapping[str, Any]]) -> dict[str, str | None]:
+def select_finalists(rows: Collection[Mapping[str, Any]]) -> dict[str, str | None]:
     """Pick the minimum valid bank-1 median separately for old and new actions."""
     selection: dict[str, str | None] = {}
     for group in ("old", "new"):
@@ -227,13 +258,236 @@ def new_result(
     }
 
 
+def check_frozen_fields(value: object, expected: Mapping[str, object], context: str) -> None:
+    """Compare a collector record without accepting True as bank 1 or 0 as a disabled flag."""
+    fields = exact_fields(value, required=expected, context=context)
+    for name, target in expected.items():
+        if type(fields[name]) is not type(target) or fields[name] != target:
+            raise ProtocolError(f"{context}.{name} differs from the frozen value {target!r}")
+
+
+def _check_observation(row: Mapping[str, object], workload: Workload) -> None:
+    """Only a completed timing can have quantiles. Earlier failures retain their diagnostics."""
+    correct = exact_bool(row["correct"], context="correct")
+    error = row["error"]
+    stage = reason = None
+    if error is not None:
+        # The collector embeds str(exc) verbatim, including trailing newlines.
+        if type(error) is not str:
+            raise ValueError("error must be a string or null")
+        stage, _, reason = nonblank_string(error.rstrip(), context="error").partition(":")
+        reason = reason.strip()
+        if stage not in ("compile", "correctness", "timing") or not reason:
+            raise ValueError("error must identify the compile, correctness or timing failure")
+    if correct != (stage is None or stage == "timing"):
+        raise ValueError("correct flag contradicts the collector failure stage")
+
+    compile_seconds = optional_finite_float(
+        row["compile_seconds"], context="compile_seconds", minimum=0
+    )
+    if (compile_seconds is None) != (stage == "compile"):
+        raise ValueError("compile_seconds must be recorded exactly when compilation succeeded")
+    maximum = optional_finite_float(row["max_abs_error"], context="max_abs_error", minimum=0)
+    if stage == "compile" and maximum is not None:
+        raise ValueError("compile failure cannot have a max_abs_error")
+    # Only the collector's own ValueErrors identify where the numerical check stopped.
+    if reason is not None:
+        if reason == f"ValueError: {NONFINITE_OUTPUT}" and (
+            stage != "correctness" or maximum is not None
+        ):
+            raise ValueError("non-finite output must fail correctness before max_abs_error")
+        if reason == f"ValueError: {OUTSIDE_TOLERANCE}" and (
+            stage != "correctness" or maximum is None or maximum <= ATOL
+        ):
+            raise ValueError("outside tolerance requires max_abs_error > atol during correctness")
+        if reason == f"ValueError: {INVALID_TIMING}" and stage != "timing":
+            raise ValueError("invalid timing must be a timing failure")
+    if maximum is not None:
+        # Each FP16 product is in [-1, 1]. Allow a full FP32 epsilon per term
+        # in the reference sum and one more for subtracting the finite FP16 output.
+        reference_limit = workload.k * (1 + workload.k * _FP32_EPS)
+        if maximum > (_FP16_MAX + reference_limit) * (1 + _FP32_EPS):
+            raise ValueError("max_abs_error exceeds the finite FP16 output and reference bound")
+    # The actual elementwise limit depends on the unrecorded reference.
+    if correct and (maximum is None or maximum > ATOL + RTOL * workload.k):
+        raise ValueError("missing or impossible max_abs_error for a passed correctness check")
+
+    if error is not None:
+        if any(
+            row[name] is not None for name in ("p20_ms", "median_ms", "p80_ms", "timing_seconds")
+        ):
+            raise ValueError("a failed observation cannot contain timing results")
+        return
+    wall = finite_float(row["timing_seconds"], context="timing_seconds", strictly_positive=True)
+    low, median, high = (
+        finite_float(row[name], context=name, strictly_positive=True)
+        for name in ("p20_ms", "median_ms", "p80_ms")
+    )
+    if not low <= median <= high:
+        raise ValueError("timing quantiles must be ordered p20 <= median <= p80")
+    limit = math.nextafter(wall, math.inf)  # Allow one rounding step in the recorded seconds.
+    if high / 1000 > limit:
+        raise ValueError("p80_ms exceeds the entire timing_seconds interval")
+    # Distinct quantiles rule out a single sample. For even counts the middle
+    # pair sums to twice the median; for odd counts at least two samples reach it.
+    if low < high and 2 * median / 1000 > limit:
+        raise ValueError("distinct quantiles require twice median_ms to fit in timing_seconds")
+    if low == high:
+        return
+
+    # The sample count was not recorded. Test the small counts separately
+    # using linear interpolation at p20, p50 and p80. With four or more
+    # samples the middle pair and maximum alone require 2*median + p80.
+    slack = 8 * _FP32_EPS * high
+    if 2 * median + high <= limit * 1000 + slack:
+        return
+    # Two timings: p20 and p80 are symmetric and p20 >= .4 * median.
+    if low + slack >= 0.4 * median:
+        if abs(low + high - 2 * median) <= slack:
+            return
+        # Three timings: p20=.6*a+.4*b, median=b, p80=.4*b+.6*c.
+        total = (low + high - 0.2 * median) / 0.6
+        if total <= limit * 1000 + slack:
+            return
+    raise ValueError("joint timing quantiles cannot fit in timing_seconds")
+
+
+def _check_session_budget(
+    rows: list[dict[str, Any]], start: int, stop: int, duration: float, session_id: str
+) -> None:
+    # measure_unit runs these intervals serially. Setup, correctness and checkpoint
+    # overhead are not recorded per row, so the sum is a lower bound, not an equality.
+    try:
+        elapsed = math.fsum(
+            seconds
+            for i in range(start, stop)
+            for field in ("compile_seconds", "timing_seconds")
+            if (seconds := rows[i][field]) is not None
+        )
+    except OverflowError as exc:
+        raise ProtocolError(f"session {session_id} measurement durations overflow") from exc
+    if elapsed - duration > math.ulp(duration):
+        raise ProtocolError(
+            f"session {session_id}: compile_seconds and timing_seconds total {elapsed}s, "
+            f"exceeding duration_seconds {duration}s"
+        )
+
+
+def replay_units(
+    result: Mapping[str, Any],
+    workloads: Sequence[Workload],
+    *,
+    completed: set[tuple[int, str]] | None = None,
+) -> dict[tuple[int, str], dict[str, dict[str, Any]]]:
+    """Validate observations and their schedule; checkpoints may stop between units."""
+    sessions, rows, selected = result.get("sessions"), result.get("rows"), result.get("selected")
+    if type(sessions) is not list or type(rows) is not list or type(selected) is not dict:
+        raise ProtocolError("expected lists of sessions and rows and a selected workload map")
+    schedule = (
+        (bank, index, workload)
+        for bank in BANKS
+        for index, workload in enumerate(bank_order(workloads, bank))
+    )
+    # Both report and checkpoint admission verify the action set before replay.
+    actions = {r["config_key"]: r for group in result["action_set"].values() for r in group}
+    actions["torch"] = {"family": "torch", "config": None}
+    units: dict[tuple[int, str], dict[str, dict[str, Any]]] = {}
+    seen: set[str] = set()
+    duration = 0.0
+    cursor = 0
+    identity = {"hardware": result["hardware"], "source_commit": result["source_commit"]}
+    if "run" in result:  # The published collection predates named runs and runners.
+        identity["runner"] = result["run"]["runner"]
+    for value in sessions:
+        session = exact_fields(
+            value, required=("id", "units", "duration_seconds", *identity), context="session"
+        )
+        session_id = nonblank_string(session["id"], context="session id")
+        if session_id in seen:
+            raise ProtocolError("duplicate session id")
+        seen.add(session_id)
+        for field, expected in identity.items():
+            if strict_json_dumps(session[field]) != strict_json_dumps(expected):
+                raise ProtocolError(f"session {field} differs from the run")
+        seconds = session["duration_seconds"]
+        try:
+            budget = finite_float(
+                seconds, context="session duration_seconds", strictly_positive=True
+            )
+        except OverflowError as exc:
+            raise ProtocolError("session duration_seconds is out of range") from exc
+        if budget != seconds:
+            raise ProtocolError("session duration_seconds loses precision")
+        recorded = session["units"]
+        if type(recorded) is not list or not recorded:
+            raise ProtocolError("session units must be a nonempty list")
+        start = cursor
+        for unit in recorded:
+            planned = next(schedule, None)
+            if type(unit) is not list or len(unit) != 2 or planned is None:
+                raise ProtocolError("unexpected session unit; expected [bank, workload_key]")
+            bank, index, workload = planned
+            key = workload.key
+            if exact_int(unit[0], context="session bank") != bank or unit[1] != key:
+                raise ProtocolError(f"session unit differs from frozen workload order: {unit}")
+            finalists = None if bank == 1 else frozenset(k for k in selected[key].values() if k)
+            workload_fields = workload.to_dict()
+            measurements: dict[str, dict[str, Any]] = {}
+            for config in timing_order(bank, index, workload, finalists):
+                if cursor == len(rows):
+                    raise ProtocolError(f"missing bank-{bank} measurement for workload {key}")
+                row = exact_fields(rows[cursor], required=_ROW_FIELDS, context="measurement row")
+                if (
+                    exact_int(row["bank"], context="bank") != bank
+                    or row["workload_key"] != key
+                    or row["config_key"] != config
+                ):
+                    raise ProtocolError(
+                        f"bank-{bank} missing, inapplicable or out-of-order measurement for {key}"
+                    )
+                check_frozen_fields(row["workload"], workload_fields, "workload")
+                action = actions[config]
+                if row["family"] != action["family"]:
+                    raise ProtocolError("row family differs from the frozen manifest")
+                if config == "torch":
+                    if row["config"] is not None:
+                        raise ProtocolError("torch must not have a Triton config")
+                else:
+                    check_frozen_fields(row["config"], action["config"], f"config {config}")
+                try:
+                    _check_observation(row, workload)
+                except ValueError as exc:
+                    raise ProtocolError(f"measurement row {cursor + 1}: {exc}") from exc
+                measurements[config] = row
+                cursor += 1
+            if bank == 1:
+                choices = select_finalists(measurements.values())
+                if selected.get(key) != choices:
+                    raise ProtocolError(f"selected actions differ from bank-1 minimum for {key}")
+            units[bank, key] = measurements
+        _check_session_budget(rows, start, cursor, budget, session_id)
+        duration += budget
+    if cursor != len(rows) or (completed is not None and units.keys() != completed):
+        raise ProtocolError("session rows do not match its completed units")
+    if completed is None and next(schedule, None) is not None:
+        raise ProtocolError("session workload coverage is incomplete")
+    if len(selected) != sum(bank == 1 for bank, _ in units):
+        raise ProtocolError("selected workload coverage differs from completed bank 1")
+    # Compare the original number. Converting an adjacent integer to float
+    # first can turn a mismatched total into an exact match.
+    total = result.get("duration_seconds")
+    if type(total) not in (int, float) or not math.isfinite(duration) or duration != total:
+        raise ProtocolError("session durations differ from the run duration_seconds")
+    return units
+
+
 def start_or_resume(
     path: Path, fresh: Mapping[str, Any], workloads: Sequence[Workload]
 ) -> tuple[dict[str, Any], set[tuple[int, str]]]:
     """Load a matching checkpoint, or start from ``fresh`` when none exists.
 
-    Any difference in an identity field is an error: a changed run, plan, device,
-    software, precision setting, protocol or action set needs a new run ID.
+    A changed source commit needs a new run ID even if the package and collector
+    digests are unchanged. Only complete units in collector order may be skipped.
     """
     if not path.exists():
         return dict(fresh), set()
@@ -243,19 +497,34 @@ def start_or_resume(
     saved = checkpoint["data"]
     if not isinstance(saved, dict):
         raise ProtocolError(f"{path} has no checkpoint data")
-    for field in IDENTITY_FIELDS:
-        if saved.get(field) != fresh[field]:
+    if saved.keys() != fresh.keys():
+        raise ProtocolError(f"{path} has incompatible checkpoint data fields")
+    # Canonical JSON distinguishes booleans from integers even in nested
+    # records. Dictionary equality alone admits e.g. selection_bank=true.
+    for field in ("schema_version", *IDENTITY_FIELDS):
+        if strict_json_dumps(saved[field]) != strict_json_dumps(fresh[field]):
             raise ProtocolError(
                 f"checkpoint {path} differs in {field}; use a new run ID instead of "
                 "mixing experiments"
             )
     planned = {(bank, w.key) for bank in BANKS for w in workloads}
-    completed = {(int(bank), str(key)) for bank, key in checkpoint["completed_units"]}
-    if not completed <= planned:
-        raise ProtocolError(f"checkpoint {path} records units outside this run's plan")
-    measured = {(int(r["bank"]), str(r["workload_key"])) for r in saved["rows"]}
-    if measured != completed:
-        raise ProtocolError(f"checkpoint {path} rows do not match its completed units")
+    recorded = checkpoint["completed_units"]
+    if type(recorded) is not list:
+        raise ProtocolError(f"checkpoint {path} must list completed units")
+    completed: set[tuple[int, str]] = set()
+    for unit in recorded:
+        if (
+            type(unit) is not list
+            or len(unit) != 2
+            or type(unit[0]) is not int
+            or type(unit[1]) is not str
+            or (unit[0], unit[1]) not in planned
+        ):
+            raise ProtocolError(f"checkpoint {path} records units outside this run's plan")
+        completed.add((unit[0], unit[1]))
+    if len(completed) != len(recorded):
+        raise ProtocolError(f"checkpoint {path} repeats a completed unit")
+    replay_units(saved, workloads, completed=completed)
     return saved, completed
 
 

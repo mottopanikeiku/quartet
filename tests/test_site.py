@@ -57,6 +57,7 @@ class _Page(HTMLParser):
         values = dict(attrs)
         self.tags.add(tag)
         if values.get("id"):
+            assert values["id"] not in self.ids, f"duplicate HTML id: {values['id']}"
             self.ids.add(str(values["id"]))
         for attribute in ("href", "src"):
             if values.get(attribute) is not None:
@@ -123,7 +124,7 @@ def test_readme_figure_matches_report_chart(tmp_path: Path) -> None:
 
 
 def test_four_gpu_table_uses_original_archives_and_fixed_passes() -> None:
-    rows = _rows("gpus")
+    rows = _rows("gpus-table")
     assert set(rows) == {"T4", "A10", "L4", "H100"}
     for label, path, device in _BUILDER.ORIGINAL_GPUS:
         (dataset,) = [
@@ -275,7 +276,7 @@ def test_wins_table_lists_every_summary_win() -> None:
 
 
 def test_regime_table_matches_summary_counts_and_diagnosis_means() -> None:
-    table = _parse().tables["regimes"][1:]
+    table = _parse().tables["regimes-table"][1:]
     regimes = _DIAGNOSIS["expansion"]["by_regime"]
     by_m = {m["m"]: m for m in _SUMMARY["by_m"]}
     assert len(table) == len(regimes) == len(by_m)
@@ -304,9 +305,17 @@ def test_bank_table_reports_every_multi_bank_view_without_pooling() -> None:
         if any(p["full_roster"]["overall"]["named_count"] for p in d["bank_pairs"])
     ]
     assert len(table) == len(multi)
+    files = {d["path"] for d in multi}
+    views = {d["view"] for d in multi}
+    overlaps = _DIAGNOSIS["shared_cells"]
+    within = sum(set(pair["views"]) <= views for pair in overlaps)
+    assert f"{len(multi)} multi-pass hardware views across {len(files)} archives" in _PAGE
+    assert f"Across all {len(_DIAGNOSIS['datasets'])} views," in _PAGE
+    assert f"{len(overlaps)} pairs share measurements, including {within} pairs within" in _PAGE
     for row, dataset in zip(table, multi, strict=True):
         assert row[0] == f"{dataset['path']} {dataset['hardware']['device_name']}"
         assert row[2] == f"{sum(b['observed_cells'] for b in dataset['banks']):,}"
+        assert int(row[-1]) == sum(dataset["view"] in pair["views"] for pair in overlaps)
     single = _parse().tables["single-bank"][1:]
     assert len(single) == sum(not d["bank_pairs"] for d in _DIAGNOSIS["datasets"])
     # The expansion's finalist-only pair is never shown as a full-roster pair.
@@ -314,8 +323,12 @@ def test_bank_table_reports_every_multi_bank_view_without_pooling() -> None:
 
 
 def test_dossier_table_shows_only_bank1_finalists_with_their_measurements() -> None:
-    table = _parse().tables["dossier"][1:]
-    selected = [p for p in _DIAGNOSIS["dossier"]["predictions"] if p["bank1_selected"]]
+    table = _parse().tables["dossier-table"][1:]
+    predictions = _DIAGNOSIS["dossier"]["predictions"]
+    distinct = len({p["config_key"] for p in predictions})
+    counts = f"{len(predictions)} workload/configuration predictions across {distinct} distinct"
+    assert counts in _PAGE
+    selected = [p for p in predictions if p["bank1_selected"]]
     assert len(table) == len(selected)
     for row, p in zip(table, selected, strict=True):
         assert row[2] == p["config_key"]

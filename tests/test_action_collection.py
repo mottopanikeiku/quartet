@@ -75,6 +75,10 @@ def _spec(**changes: Any) -> RunSpec:
     return RunSpec(**fields)
 
 
+_ACTIONS = {r["config_key"]: r for group in action_set_manifest().values() for r in group}
+_ACTIONS["torch"] = {"family": "torch", "config_key": "torch", "config": None}
+
+
 def _median(bank: int, workload: Workload, key: str) -> float:
     # Deterministic fake medians: distinct per unit and action, so selection is unique.
     return 0.01 + (sum(map(ord, f"{bank}{workload.key}{key}")) % 997) / 1e5
@@ -97,17 +101,21 @@ class _FakeMeasure:
         rows = []
         for key in timing_order(bank, index, workload, finalists):
             failed = key in self.failing_keys
-            family = "torch" if key == "torch" else ("old" if ":" not in key else key.split(":")[0])
-            median = None if failed else _median(bank, workload, key)
+            median = _median(bank, workload, key)
             rows.append(
                 {
                     "workload_key": workload.key,
+                    "workload": workload.to_dict(),
                     "bank": bank,
-                    "family": family,
-                    "config_key": key,
+                    **_ACTIONS[key],
                     "correct": not failed,
                     "error": "compile: RuntimeError: boom" if failed else None,
-                    "median_ms": median,
+                    "max_abs_error": None if failed else 0.001,
+                    "compile_seconds": None if failed else 0.001,
+                    "timing_seconds": None if failed else 0.01,
+                    "p20_ms": None if failed else 0.9 * median,
+                    "median_ms": None if failed else median,
+                    "p80_ms": None if failed else 1.1 * median,
                 }
             )
         return rows
@@ -306,8 +314,8 @@ def _changed(fresh: dict[str, Any], field: str) -> dict[str, Any]:
         changed["run"]["run_id"] = "other-run"
     elif field == "pilot":
         changed["pilot"] = not changed["pilot"]
-    elif field == "plan_commit":
-        changed["plan_commit"] = "e" * 40
+    elif field in ("plan_commit", "source_commit"):
+        changed[field] = "e" * 40
     elif field == "hardware":
         changed["hardware"]["device_name"] = "NVIDIA H100 PCIe"
     elif field == "software":
@@ -348,6 +356,117 @@ def test_resume_rejects_units_outside_the_plan_or_without_rows(tmp_path: Path) -
     path.write_text('{"data": {}}', encoding="utf-8")
     with pytest.raises(ProtocolError, match="not an action-expansion checkpoint"):
         start_or_resume(path, fresh, collection_workloads(True))
+
+
+@pytest.mark.parametrize("problem", ["session", "unit_order", "config_order", "selection"])
+def test_resume_requires_a_replayable_prefix(tmp_path: Path, problem: str) -> None:
+    spec = _spec()
+    path = checkpoint_path(tmp_path, spec)
+    with pytest.raises(RuntimeError, match="preemption"):
+        _run(spec, path, _FakeMeasure(fail_after=2))
+    checkpoint = json.loads(path.read_bytes())
+    data = checkpoint["data"]
+    session = data["sessions"][0]
+    if problem == "session":
+        session["source_commit"] = "e" * 40
+    elif problem == "unit_order":
+        session["units"].reverse()
+    elif problem == "config_order":
+        rows = data["rows"]
+        rows[0], rows[1] = rows[1], rows[0]
+    else:
+        del data["selected"][session["units"][0][1]]
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    resumed = _FakeMeasure()
+    with pytest.raises(ProtocolError, match="session|order|bank-1 minimum"):
+        _run(spec, path, resumed, session_id="second")
+    assert resumed.calls == []
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["version", "missing", "unknown", "pilot", "precision", "bank", "quantiles", "device", "total"],
+)
+def test_incompatible_checkpoint_never_schedules_work(tmp_path: Path, change: str) -> None:
+    spec = _spec()
+    path = checkpoint_path(tmp_path, spec)
+    with pytest.raises(RuntimeError, match="preemption"):
+        _run(spec, path, _FakeMeasure(fail_after=1))
+    checkpoint = json.loads(path.read_bytes())
+    data = checkpoint["data"]
+    if change == "version":
+        data["schema_version"] = 2
+    elif change == "missing":
+        del data["schema_version"]
+    elif change == "unknown":
+        data["extra"] = 1
+    elif change == "pilot":
+        data["pilot"] = int(data["pilot"])
+    elif change == "precision":
+        data["precision"]["allow_tf32"] = 0
+    elif change == "bank":
+        data["protocol"]["selection_bank"] = True
+    elif change == "device":
+        data["sessions"][0]["hardware"]["compute_capability"][1] = False
+    elif change == "total":
+        data["sessions"][0]["duration_seconds"] = 1.0
+        data["duration_seconds"] = True
+    else:
+        data["rows"][0].update(p20_ms=2, median_ms=4, p80_ms=9)
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    resumed = _FakeMeasure()
+    with pytest.raises(ProtocolError, match="checkpoint|timing_seconds|session hardware|duration"):
+        _run(spec, path, resumed, session_id="second")
+    assert resumed.calls == []
+
+
+@pytest.mark.parametrize(
+    "elapsed,total", [(2.0**53, 2**53 + 1), (2**53 + 1, 2.0**53), (10**310, 1), (1, 10**310)]
+)
+def test_resume_rejects_duration_rounding_before_measurement(
+    tmp_path: Path, elapsed: int | float, total: int | float
+) -> None:
+    spec = _spec()
+    path = checkpoint_path(tmp_path, spec)
+    with pytest.raises(RuntimeError, match="preemption"):
+        _run(spec, path, _FakeMeasure(fail_after=1))
+    checkpoint = json.loads(path.read_bytes())
+    data = checkpoint["data"]
+    data["sessions"][0]["duration_seconds"] = elapsed
+    data["duration_seconds"] = total
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+    resumed = _FakeMeasure()
+    with pytest.raises(ProtocolError, match="duration_seconds"):
+        _run(spec, path, resumed, session_id="second")
+    assert resumed.calls == []
+
+
+@pytest.mark.parametrize("field", ["max_abs_error", "timing_seconds", "config"])
+def test_corrupt_finalist_stops_resume_before_scoring(tmp_path: Path, field: str) -> None:
+    spec = _spec()
+    path = checkpoint_path(tmp_path, spec)
+    workloads = collection_workloads(spec.pilot)
+    with pytest.raises(RuntimeError, match="preemption"):
+        _run(spec, path, _FakeMeasure(fail_after=len(workloads)))
+    checkpoint = json.loads(path.read_bytes())
+    data = checkpoint["data"]
+    finalist = next(
+        row
+        for row in data["rows"]
+        if row["config_key"] == data["selected"][row["workload_key"]]["new"]
+    )
+    if field == "max_abs_error":
+        finalist[field] = None
+    elif field == "timing_seconds":
+        finalist[field] = 1.5 * finalist["median_ms"] / 1000
+    else:
+        finalist[field]["block_m"] *= 2
+    path.write_text(json.dumps(checkpoint), encoding="utf-8")
+
+    resumed = _FakeMeasure()
+    with pytest.raises(ProtocolError, match=field):
+        _run(spec, path, resumed, session_id="second")
+    assert resumed.calls == []
 
 
 def test_failed_candidates_stay_unselected_rows(tmp_path: Path) -> None:

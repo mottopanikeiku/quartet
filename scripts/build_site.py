@@ -268,7 +268,7 @@ def _gpu_section(diagnosis: Mapping[str, Any]) -> str:
             ]
         )
     table = _table(
-        "gpus",
+        "gpus-table",
         "Original 36 configurations; selected on pass 1, scored on pass 2",
         ("GPU", "Workloads", "Triton / torch", "Selection overhead"),
         rows,
@@ -359,10 +359,12 @@ def _result_section(summary: Mapping[str, Any], diagnosis: Mapping[str, Any]) ->
 {(1 - comparison["geometric_mean_new_to_old"]) * 100:.1f}% and improve
 {comparison["new_faster_count"]}/{overall["named_workload_count"]} workloads, which puts new/old latency at
 <strong>{comparison["geometric_mean_new_to_old"]:.3f}</strong>.
-Each ratio divides the selected candidate's median by torch's median in the same scoring pass,
-“named” weights each model projection equally, and “unique shape” first averages projections
-sharing an (M,N,K) shape, while the microsecond columns are arithmetic means. Everything comes from one
-H100 session, and {sum(w["new_to_torch"] > 0.99 for w in wins)} of the {len(wins)} wins over torch are under 1%.</p>
+In the tables, latency ratios use torch's median from the same scoring pass as the denominator.
+“Named” weights each model projection equally. “Unique shape” first averages projections
+sharing an (M,N,K) shape. The microsecond columns are arithmetic means. Everything comes from one
+H100 session, and {sum(w["new_to_torch"] > 0.99 for w in wins)} of the {len(wins)} wins over torch are under 1%.
+In both passes I timed torch first for every workload, then shuffled the Triton candidates.
+The comparison cannot rule out an order effect on these narrow wins.</p>
 {table}
 {wins_table}
 </section>"""
@@ -530,7 +532,7 @@ def _regime_section(diagnosis: Mapping[str, Any]) -> str:
             ]
         )
     table = _table(
-        "regimes",
+        "regimes-table",
         "Bank-2 results by M; the last two columns re-read the original 36-action H100 archive",
         (
             "Regime",
@@ -583,12 +585,16 @@ def _bank_section(diagnosis: Mapping[str, Any]) -> str:
         for view in pair["views"]:
             shared[view] = shared.get(view, 0) + 1
     multi, single, picks, oracles = [], [], [], []
+    multi_files: set[str] = set()
+    multi_views: set[str] = set()
     for d in diagnosis["datasets"]:
         name = f"{_repo_link(d['path'])}<br>{_e(d['hardware']['device_name'])}"
         failures = sum(b["failure_cells"] for b in d["banks"])
         cells = sum(b["observed_cells"] for b in d["banks"])
         full = [p["overall"] for p in _full_pairs(d)]
         if full:
+            multi_files.add(d["path"])
+            multi_views.add(d["view"])
             pick = [f["policy_oracle_ratio"]["named"] for f in full]
             oracle = [f["oracle_torch_ratio"]["named"] for f in full]
             picks += pick
@@ -620,7 +626,7 @@ def _bank_section(diagnosis: Mapping[str, Any]) -> str:
             )
     multi_table = _table(
         "bank-pairs",
-        "Every stored multi-bank archive whose banks share the full action set; ranges are over that view's bank pairs",
+        "Passes with the same action set. Ranges span pairs of passes within each view.",
         (
             "View",
             "Banks",
@@ -629,7 +635,7 @@ def _bank_section(diagnosis: Mapping[str, Any]) -> str:
             "Earlier-bank pick / oracle",
             "Oracle / torch",
             "Same winner",
-            "Overlapping archives",
+            "Overlapping views",
         ),
         multi,
     )
@@ -643,33 +649,36 @@ def _bank_section(diagnosis: Mapping[str, Any]) -> str:
             "Failed",
             "Workloads",
             "In-sample oracle / torch",
-            "Overlapping archives",
+            "Overlapping views",
         ),
         single,
     )
     worst = max(picks) - 1
+    multi_overlaps = sum(
+        all(view in multi_views for view in pair["views"]) for pair in diagnosis["shared_cells"]
+    )
     return f"""
 <section id="bank" aria-labelledby="bank-title">
 <h2 id="bank-title">Selection loss across the stored measurements</h2>
-<p>For each pair of timing passes I select the fastest valid action on the earlier pass and
-score it on the later pass, against the later pass's own minimum, and across {len(multi)} multi-pass
-archives the selection is at most {bound_pct(worst, upper=True)} slower in geometric-mean latency.
-The same-pass minimum ranges from {_ratio(min(oracles))} to {_ratio(max(oracles))} torch, so where the
-gap is large the kernel set is the main constraint.</p>
-<p>This comparison uses exhaustive selection, and the probe-limited Thompson sampling and transfer
-results are in the <a href="transfer.html">original tuning report</a>.</p>
+<p>I compared {len(multi)} multi-pass hardware views across {len(multi_files)} archives.
+For each workload I picked the fastest valid configuration on the earlier pass and timed it on
+the later pass. Across pass pairs, that pick was at most {bound_pct(worst, upper=True)} slower in geometric-mean latency
+than the later pass’s minimum. The minimum ranged from {_ratio(min(oracles))} to {_ratio(max(oracles))} torch.</p>
+<p>This comparison uses exhaustive selection. For limited probe budgets, see the
+<a href="transfer.html">original tuning report</a>.</p>
+<p class="note">Each view pairs one file with one hardware profile. The overlap columns count other
+views in the {_repo_link(DIAGNOSIS, "full diagnosis")}. Across all {len(diagnosis["datasets"])} views,
+{len(diagnosis["shared_cells"])} pairs share measurements, including {multi_overlaps} pairs within the multi-pass table.
+I report views separately to avoid counting the same measurements twice.</p>
 {multi_table}
 {single_table}
-<p class="note">Some archives contain the same measurements with different hardware labels or
-combined acquisition sessions, so the {len(diagnosis["shared_cells"])} archive pairs that overlap are
-listed separately rather than pooled, and the full per-shape results and failure counts are in
-{_repo_link(DIAGNOSIS)}.</p>
 </section>"""
 
 
 def _dossier_section(diagnosis: Mapping[str, Any]) -> str:
     dossier = diagnosis["dossier"]
     predictions = dossier["predictions"]
+    distinct = len({p["config_key"] for p in predictions})
     rows = []
     for p in predictions:
         if not p["bank1_selected"]:
@@ -694,7 +703,7 @@ def _dossier_section(diagnosis: Mapping[str, Any]) -> str:
         )
     shape = predictions[0]["shape"]
     table = _table(
-        "dossier",
+        "dossier-table",
         f"Qwen2.5-7B FFN-down (N={shape[1]}, K={shape[2]}): bank-1-selected old and new actions, "
         f"{dossier['sm_count']} SMs",
         (
@@ -760,8 +769,9 @@ ordinary and persistent new action has BM ≥ {smallest_bm}, with only split-K, 
 BM = {_e(", ".join(map(str, split_bm)))}. Some selected new actions launch fewer matmul programs than the
 {dossier["sm_count"]} SMs ({_e(sparse)}), and profiler counters would be needed to measure the cost of
 padding, occupancy and memory traffic.</p>
-<p class="note">{_repo_link(DIAGNOSIS)} contains all {len(predictions)} configurations under
-<code>dossier</code>. {_repo_link("tests/test_kernel_dossier.py")} checks the formulas.</p>
+<p class="note">The <code>dossier</code> in {_repo_link(DIAGNOSIS)} contains
+{len(predictions)} workload/configuration predictions across {distinct} distinct
+configurations. {_repo_link("tests/test_kernel_dossier.py")} checks the formulas.</p>
 <h3>Formulas</h3>
 {formulas}
 </section>"""
@@ -799,7 +809,7 @@ def render(
             ),
             (
                 f"{(1 - overall['old_new_comparison']['geometric_mean_new_to_old']) * 100:.0f}%",
-                "lower H100 latency after expanding the kernel set",
+                "lower H100 latency with the new set vs the original 36",
             ),
             (f"{new['geometric_mean_to_torch']:.2f}×", "new H100 actions / torch latency"),
             (
@@ -840,10 +850,10 @@ def render(
 <header>
 <p class="eyebrow">quartet · <a href="{REPOSITORY}">source</a></p>
 <h1>Triton matmul tuning across four GPUs</h1>
-<p class="lede">A Triton autotuner measured against torch.matmul on T4, A10, L4 and H100. In the
-original four-GPU comparison the configuration picked on one timing pass was within 0.7% of the
-fastest of the 36 on a second pass, yet Triton on the H100 still trailed torch, so I wrote ten new
-kernels that cut its H100 latency by 27%.</p>
+<p class="lede">On T4, A10, L4 and H100, the pass-1 picks came within 0.7% of the best of 36
+configurations on pass 2 in geometric-mean latency. On H100 they still trailed torch.matmul.
+I expanded the search space with ten configurations, including four split-K variants.
+In a separate H100 session, the new set cut geometric-mean latency by 27% versus the original 36.</p>
 <div class="strip">{strip}</div>
 <nav aria-label="Sections"><ul>
 <li><a href="#gpus">Four GPUs</a></li><li><a href="#result">H100 expansion</a></li>

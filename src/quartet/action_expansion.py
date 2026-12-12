@@ -27,6 +27,9 @@ import triton.language as tl
 
 from quartet.action_collection import (
     ATOL,
+    INVALID_TIMING,
+    NONFINITE_OUTPUT,
+    OUTSIDE_TOLERANCE,
     REP_MS,
     RTOL,
     WARMUP_MS,
@@ -248,18 +251,18 @@ def measure_unit(
             row["compile_seconds"] = time.monotonic() - compile_started
             stage = "correctness"
             if not bool(torch.isfinite(output).all().item()):
-                raise ValueError("non-finite output")
+                raise ValueError(NONFINITE_OUTPUT)
             torch.sub(output, expected, out=difference)
             difference.abs_()
             row["max_abs_error"] = float(difference.max().item())
             if not _within_tolerance(difference, expected, atol=ATOL, rtol=RTOL):
-                raise ValueError("outside unchanged atol=rtol=1e-2 tolerance")
+                raise ValueError(OUTSIDE_TOLERANCE)
             row["correct"] = True
             del output
             stage = "timing"
             quantiles, wall_ms = _timed_do_bench(function, warmup_ms=WARMUP_MS, rep_ms=REP_MS)
             if not all(math.isfinite(v) and v > 0 for v in quantiles):
-                raise ValueError("non-positive or non-finite timing")
+                raise ValueError(INVALID_TIMING)
             row.update(
                 p20_ms=quantiles[0],
                 median_ms=quantiles[1],

@@ -12,15 +12,25 @@ import argparse
 import hashlib
 import math
 import os
+import re
 from collections.abc import Sequence
 from html import escape
 from pathlib import Path
 from typing import Any, cast
 
-from quartet.action_collection import RUNNERS, validate_run_id
-from quartet.action_configs import action_set_manifest, candidates_for
-from quartet.configs import DEFAULT_CONFIGS, DEFAULT_WORKLOADS, Workload
-from quartet.tooling.artifacts import read_json, strict_json_dumps
+from quartet.action_collection import (
+    RUNNERS,
+    check_frozen_fields,
+    protocol,
+    replay_units,
+    validate_run_id,
+)
+from quartet.action_configs import action_set_manifest
+from quartet.configs import DEFAULT_WORKLOADS, Workload
+from quartet.errors import ArtifactError
+from quartet.hardware import HARDWARE_EXPECTATIONS, validate_hardware
+from quartet.schema import HardwareProfile
+from quartet.tooling.artifacts import strict_json_dumps, strict_json_loads
 from quartet.validation import (
     exact_bool,
     exact_fields,
@@ -28,27 +38,9 @@ from quartet.validation import (
     exact_object,
     finite_float,
     nonblank_string,
-    optional_finite_float,
-    optional_nonblank_string,
 )
 
 _REPO = Path(__file__).resolve().parents[1]
-_ROW_FIELDS = (
-    "workload_key",
-    "workload",
-    "bank",
-    "family",
-    "config_key",
-    "config",
-    "correct",
-    "error",
-    "p20_ms",
-    "median_ms",
-    "p80_ms",
-    "max_abs_error",
-    "compile_seconds",
-    "timing_seconds",
-)
 _ARMS = ("old", "new", "union")
 _NOTE = (
     "Selection uses only bank 1 (minimum valid median, then config-key tie-break); "
@@ -61,13 +53,49 @@ _NOTE = (
 )
 
 
+def _check_provenance(raw: dict[str, object], hardware: HardwareProfile) -> None:
+    recorded = exact_object(raw["protocol"], context="protocol")
+    if recorded.keys() <= {"selection_bank", "scoring_bank", "quantiles"}:
+        raise ValueError(
+            "incompatible legacy protocol: bank labels cannot establish timing or correctness"
+        )
+    check_frozen_fields(recorded, protocol(), "protocol")
+    check_frozen_fields(
+        raw["precision"],
+        {
+            "allow_tf32": False,
+            "allow_fp16_reduced_precision_reduction": True,
+            "float32_matmul_precision": "highest",
+        },
+        "precision",
+    )
+    for name in ("plan_commit", "source_commit"):
+        if not re.fullmatch("[0-9a-f]{40}", nonblank_string(raw[name], context=name)):
+            raise ValueError(f"{name} must be a full commit hash")
+    software = exact_fields(
+        raw["software"],
+        required=("torch", "triton", "numpy", "source_sha256", "collector_sha256"),
+        context="software",
+    )
+    for name in ("source_sha256", "collector_sha256"):
+        if not re.fullmatch("[0-9a-f]{64}", nonblank_string(software[name], context=name)):
+            raise ValueError(f"software.{name} must be a SHA-256 digest")
+    nonblank_string(software["numpy"], context="software.numpy")
+    for package, version, runtime in (
+        ("torch", "2.8.0", hardware.torch_version),
+        ("triton", "3.4.0", hardware.triton_version),
+    ):
+        # Distribution metadata can omit the runtime's local CUDA build suffix.
+        if (
+            not runtime
+            or runtime.partition("+")[0] != version
+            or software[package] not in (version, runtime)
+        ):
+            raise ValueError(f"software.{package} and hardware must agree on {package} {version}")
+
+
 def _valid(row: dict[str, Any]) -> bool:
-    return bool(row["correct"] and row["error"] is None and row["median_ms"] is not None)
-
-
-def _winner(rows: Sequence[dict[str, Any]]) -> dict[str, Any] | None:
-    valid = [row for row in rows if _valid(row)]
-    return min(valid, key=lambda row: (row["median_ms"], row["config_key"])) if valid else None
+    return row["error"] is None
 
 
 def _geomean(values: Sequence[float]) -> float | None:
@@ -85,8 +113,12 @@ def _ratio(numerator: float | None, denominator: float | None) -> float | None:
     return result
 
 
+def _comparable(workload: dict[str, Any]) -> bool:
+    return all(workload[f"{arm}_to_torch"] is not None for arm in _ARMS)
+
+
 def _aggregate(workloads: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    comparable = [w for w in workloads if all(w[f"{arm}_to_torch"] is not None for arm in _ARMS)]
+    comparable = [w for w in workloads if _comparable(w)]
     arms: dict[str, Any] = {}
     for arm in _ARMS:
         ratios = [w[f"{arm}_to_torch"] for w in comparable]
@@ -137,9 +169,7 @@ def _arm_result(row: dict[str, Any] | None, selected: dict[str, Any] | None) -> 
         "family": row["family"],
         "config": row["config"],
         "status": "scored" if _valid(row) else "bank2_failure",
-        "error": row["error"]
-        if row["error"] is not None
-        else (None if _valid(row) else "correctness check failed"),
+        "error": row["error"],
         "p20_ms": row["p20_ms"],
         "median_ms": row["median_ms"],
         "p80_ms": row["p80_ms"],
@@ -158,6 +188,11 @@ def analyze(
     the CLI never infers or silently accepts a reduced full-run corpus.
     """
     raw = exact_object(data, context="action expansion artifact")
+    missing = {"pilot", "precision", "source_commit", "sessions"} - raw.keys()
+    if missing:
+        raise ValueError(
+            f"incompatible legacy artifact: missing protocol provenance {sorted(missing)}"
+        )
     metadata: dict[str, Any] = {
         field: raw[field]
         for field in ("run", "pilot", "precision", "source_commit", "cloud", "sessions")
@@ -188,19 +223,13 @@ def analyze(
         validate_run_id(nonblank_string(run["run_id"], context="run.run_id"))
         if run["runner"] not in RUNNERS:
             raise ValueError(f"run.runner must be one of {RUNNERS}")
-        for field in ("gpu", "hardware_validation"):
-            nonblank_string(run[field], context=f"run.{field}")
-    if "pilot" in metadata:
-        exact_bool(metadata["pilot"], context="pilot")
-    if "precision" in metadata:
-        exact_object(metadata["precision"], context="precision")
-    if "source_commit" in metadata:
-        nonblank_string(metadata["source_commit"], context="source_commit")
-    if "sessions" in metadata:
-        if type(metadata["sessions"]) is not list:
-            raise ValueError("sessions must be a list")
-        for session in metadata["sessions"]:
-            exact_object(session, context="session")
+        gpu = nonblank_string(run["gpu"], context="run.gpu")
+        expected_check = (
+            "registry expectation" if gpu in HARDWARE_EXPECTATIONS else "unlisted GPU label"
+        )
+        if run["hardware_validation"] != expected_check:
+            raise ValueError("run.hardware_validation contradicts run.gpu")
+    exact_bool(metadata["pilot"], context="pilot")
     if "cloud" in metadata:
         cloud = exact_object(metadata["cloud"], context="cloud")
         for field in ("gpu", "note"):
@@ -216,103 +245,53 @@ def analyze(
                 finite_float(cloud[field], context=f"cloud.{field}", minimum=0)
     if exact_int(raw["schema_version"], context="schema_version") != 1:
         raise ValueError("unsupported action expansion schema_version")
-    nonblank_string(raw["plan_commit"], context="plan_commit")
-    for field in ("hardware", "software", "protocol"):
-        exact_object(raw[field], context=field)
-    finite_float(raw["duration_seconds"], context="duration_seconds", minimum=0)
+    hardware = HardwareProfile.from_dict(raw["hardware"])
+    if hardware.gpu in HARDWARE_EXPECTATIONS:
+        validate_hardware(hardware, HARDWARE_EXPECTATIONS[hardware.gpu])
+    for field in ("run", "cloud"):
+        if field in metadata and metadata[field].get("gpu", hardware.gpu) != hardware.gpu:
+            raise ValueError(f"{field}.gpu differs from hardware.gpu")
+    _check_provenance(raw, hardware)
+    finite_float(raw["duration_seconds"], context="duration_seconds", strictly_positive=True)
     manifest = action_set_manifest()
     saved_manifest = exact_fields(raw["action_set"], required=("old", "new"), context="action_set")
     for arm in ("old", "new"):
         records = saved_manifest[arm]
         if type(records) is not list:
             raise ValueError(f"action_set.{arm} must be a list")
-        parsed: list[dict[str, Any]] = [
-            exact_fields(
-                r, required=("family", "config_key", "config"), context=f"action_set.{arm}"
+        expected_configs = {r["config_key"]: r for r in manifest[arm]}
+        for record in records:
+            entry = exact_fields(
+                record, required=("family", "config_key", "config"), context=f"action_set.{arm}"
             )
-            for r in records
-        ]
-        keys = [nonblank_string(r["config_key"], context="manifest config_key") for r in parsed]
-        if len(set(keys)) != len(keys):
-            raise ValueError("duplicate action manifest config")
-        if sorted(parsed, key=lambda r: r["config_key"]) != sorted(
-            manifest[arm], key=lambda r: r["config_key"]
-        ):
-            raise ValueError(f"action_set.{arm} differs from the frozen action manifest")
+            key = nonblank_string(entry["config_key"], context="manifest config_key")
+            identity = expected_configs.pop(key, None)
+            if not identity or entry["family"] != identity["family"]:
+                raise ValueError(f"unexpected or duplicate action_set.{arm} config: {key}")
+            check_frozen_fields(entry["config"], identity["config"], f"action_set.{arm}.{key}")
+        if expected_configs:
+            raise ValueError(f"action_set.{arm} is incomplete")
     roster = {w.key: w for w in expected_workloads}
     if not roster or len(roster) != len(expected_workloads):
         raise ValueError("expected workload roster must be nonempty and unique")
     if metadata.get("pilot") and set(roster) == {w.key for w in DEFAULT_WORKLOADS}:
         raise ValueError("pilot artifacts require an explicitly reduced expected workload roster")
-    identities = {r["config_key"]: r for arm in ("old", "new") for r in manifest[arm]}
-    identities["torch"] = {"family": "torch", "config_key": "torch", "config": None}
-    expected_bank1 = {
-        key: {"torch", *(c.key for c in DEFAULT_CONFIGS), *(c.key for c in candidates_for(w))}
-        for key, w in roster.items()
-    }
-    if type(raw["rows"]) is not list:
-        raise ValueError("rows must be a list")
-    rows: dict[tuple[str, int, str], dict[str, Any]] = {}
-    failures: list[dict[str, Any]] = []
-    for value in raw["rows"]:
-        row: dict[str, Any] = dict(
-            exact_fields(value, required=_ROW_FIELDS, context="measurement row")
-        )
-        key = nonblank_string(row["workload_key"], context="workload_key")
-        workload = Workload.from_dict(row["workload"])
-        if key not in roster or workload != roster[key] or workload.key != key:
-            raise ValueError("unexpected workload or inconsistent workload identity")
-        bank = exact_int(row["bank"], context="bank")
-        if bank not in (1, 2):
-            raise ValueError("bank must be 1 or 2")
-        config_key = nonblank_string(row["config_key"], context="config_key")
-        if config_key not in expected_bank1[key]:
-            raise ValueError("unexpected or inapplicable config")
-        identity = identities[config_key]
-        if row["family"] != identity["family"] or row["config"] != identity["config"]:
-            raise ValueError("row config identity differs from the frozen manifest")
-        row["correct"] = exact_bool(row["correct"], context="correct")
-        row["error"] = optional_nonblank_string(row["error"], context="error")
-        for field in ("p20_ms", "median_ms", "p80_ms"):
-            row[field] = optional_finite_float(row[field], context=field, strictly_positive=True)
-        for field in ("max_abs_error", "compile_seconds", "timing_seconds"):
-            row[field] = optional_finite_float(row[field], context=field, minimum=0)
-        times = [row[f] for f in ("p20_ms", "median_ms", "p80_ms")]
-        if any(t is None for t in times) and not all(t is None for t in times):
-            raise ValueError("timing quantiles must all be present or all null")
-        if all(t is not None for t in times) and not times[0] <= times[1] <= times[2]:
-            raise ValueError("timing quantiles must be ordered p20 <= median <= p80")
-        if row["correct"] and row["error"] is None and times[1] is None:
-            raise ValueError("successful row has absent timing quantiles")
-        index = (key, bank, config_key)
-        if index in rows:
-            raise ValueError("duplicate measurement row")
-        rows[index] = row
-        if not _valid(row):
-            failures.append(row)
-    selected = exact_object(raw["selected"], context="selected")
-    if set(selected) != set(roster):
-        raise ValueError("selected workload coverage differs from expected roster")
+    units = replay_units(raw, expected_workloads)
+    # Replay checked every selection against the two bank-1 minima, including absent winners.
+    selected = cast(dict[str, dict[str, str | None]], raw["selected"])
+    failures = [row for unit in units.values() for row in unit.values() if not _valid(row)]
     summaries: list[dict[str, Any]] = []
     for key, workload in sorted(roster.items(), key=lambda pair: (pair[1].m, pair[0])):
-        bank1 = [r for (w, b, _), r in rows.items() if w == key and b == 1]
-        if {r["config_key"] for r in bank1} != expected_bank1[key]:
-            raise ValueError(f"bank-1 workload/config coverage is incomplete for {key}")
-        choices = exact_fields(selected[key], required=("old", "new"), context="selected workload")
-        old = _winner([r for r in bank1 if r["family"] == "old"])
-        new = _winner([r for r in bank1 if r["family"] in {"tile", "split_k", "persistent"}])
-        winners = {"old": old, "new": new}
-        for arm, winner in winners.items():
-            expected = winner["config_key"] if winner is not None else None
-            if choices[arm] != expected:
-                raise ValueError(f"selected {arm} differs from bank-1 minimum for {key}")
-        bank2 = {c: r for (w, b, c), r in rows.items() if w == key and b == 2}
-        expected_bank2 = {"torch", *(r["config_key"] for r in winners.values() if r is not None)}
-        if set(bank2) != expected_bank2:
-            raise ValueError(
-                f"bank-2 coverage must contain only fixed bank-1 winners and torch for {key}"
-            )
-        union = _winner([r for r in winners.values() if r is not None])
+        bank1, bank2 = units[1, key], units[2, key]
+        winners = {
+            arm: bank1[finalist] if finalist is not None else None
+            for arm, finalist in selected[key].items()
+        }
+        union = min(
+            (r for r in winners.values() if r is not None),
+            key=lambda r: (r["median_ms"], r["config_key"]),
+            default=None,
+        )
         results = {
             arm: _arm_result(bank2.get(r["config_key"]) if r is not None else None, r)
             for arm, r in {**winners, "union": union}.items()
@@ -347,7 +326,7 @@ def analyze(
             item[f"{arm}_to_torch"] = _ratio(latency, torch_ms)
         summaries.append(item)
     overall = _aggregate(summaries)
-    comparable = [w for w in summaries if all(w[f"{a}_to_torch"] is not None for a in _ARMS)]
+    comparable = [w for w in summaries if _comparable(w)]
     largest = {}
     for arm in _ARMS:
         wins = sorted(
@@ -387,6 +366,70 @@ def analyze(
         "failure_row_count": len(failures),
         "failures": sorted(failures, key=lambda r: (r["workload_key"], r["bank"], r["config_key"])),
         "figure_labels": {w["label"]: w["workload_key"] for w in summaries},
+    }
+
+
+def _win_audit(summary: dict[str, Any], rows: Sequence[dict[str, Any]], arm: str) -> dict[str, Any]:
+    """Trace selection-pass wins to held-out margins, without reselecting a kernel."""
+    first_torch = {
+        row["workload_key"]: row["median_ms"] if _valid(row) else None
+        for row in rows
+        if row["bank"] == 1 and row["family"] == "torch"
+    }
+    transitions = {status: {"win": 0, "not_win": 0} for status in ("win", "not_win", "unscored")}
+    wins = []
+    for w in summary["workloads"]:
+        if not _comparable(w):
+            continue
+        key = w["workload_key"]
+        selection = _ratio(w["bank1_selected_medians_ms"][arm], first_torch[key])
+        before = "unscored" if selection is None else "win" if selection < 1 else "not_win"
+        ratio = w[f"{arm}_to_torch"]
+        transitions[before]["win" if ratio < 1 else "not_win"] += 1
+        if ratio >= 1:
+            continue
+        candidate, torch = w["bank2"][arm], w["bank2"]["torch"]
+        wins.append(
+            {
+                "workload_key": key,
+                "selected": w["selected"][arm],
+                "bank1_ratio_to_torch": selection,
+                "bank2_ratio_to_torch": ratio,
+                "median_margin_us": (torch["median_ms"] - candidate["median_ms"]) * 1000,
+                "spread_gap_us": (torch["p20_ms"] - candidate["p80_ms"]) * 1000,
+            }
+        )
+    overall = summary["overall"]
+    return {
+        "arm": arm,
+        "device_name": summary["hardware"]["device_name"],
+        "protocol": summary["protocol"],
+        "protocol_status": "matches frozen collector metadata and order",
+        "collector": "named run" if "run" in summary else "legacy (no run ID)",
+        "run": summary.get("run"),
+        "plan_commit": summary["plan_commit"],
+        "source_commit": summary["source_commit"],
+        "software": summary["software"],
+        "precision": summary["precision"],
+        "session_count": len(summary["sessions"]),
+        "population": summary["aggregation_population"],
+        "named_workload_count": overall["named_workload_count"],
+        "unique_shape_count": overall["unique_shape_count"],
+        "old_new_comparison": overall["old_new_comparison"],
+        "comparable_count": overall["comparable_count"],
+        "noncomparable_count": overall["noncomparable_count"],
+        **overall["arms"][arm],
+        "bank1_to_bank2": transitions,
+        "separated_win_count": sum(w["spread_gap_us"] > 0 for w in wins),
+        "wins": sorted(wins, key=lambda w: (w["median_margin_us"], w["workload_key"])),
+        "interpretation": (
+            "Strictly lower than same-bank torch; ties are not wins. Bank 1 selects the "
+            "configuration, so its wins are in-sample. Bank 2 median margin = torch minus "
+            "candidate. Positive spread gap means candidate p80 < torch p20; these are "
+            "within-run quantiles, not confidence intervals or tests of significance. "
+            "Torch was timed first within each workload. This replay checks recorded "
+            "diagnostics, not the original elementwise comparison."
+        ),
     }
 
 
@@ -476,6 +519,16 @@ def render_svg(
     return "\n".join(parts) + "\n"
 
 
+def _path_identity(path: Path) -> Path | tuple[int, int]:
+    """Catch hard links as well as aliases of destinations that don't exist yet."""
+    resolved = path.resolve()
+    try:
+        info = resolved.stat()
+    except FileNotFoundError:
+        return resolved
+    return info.st_dev, info.st_ino
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=_REPO / "results/action-expansion-raw.json")
@@ -483,11 +536,32 @@ def main(argv: list[str] | None = None) -> int:
         "--output", type=Path, default=_REPO / "results/action-expansion-summary.json"
     )
     parser.add_argument("--figure", type=Path, default=_REPO / "results/action-expansion.svg")
+    parser.add_argument(
+        "--win-audit",
+        choices=_ARMS,
+        help="print selection-to-scoring win counts and held-out margins as JSON; write nothing",
+    )
     args = parser.parse_args(argv)
-    if len({args.input.resolve(), args.output.resolve(), args.figure.resolve()}) != 3:
-        raise ValueError("input, output, and figure paths must be distinct")
-    summary = analyze(read_json(args.input))
-    summary["input_sha256"] = hashlib.sha256(args.input.read_bytes()).hexdigest()
+    if not args.win_audit:
+        paths = (args.input, args.output, args.figure)
+        if len({_path_identity(path) for path in paths}) != len(paths):
+            raise ValueError("input, output, and figure paths must be distinct")
+    # Bind the report to the exact bytes decoded, not a second read of the path.
+    try:
+        payload = args.input.read_bytes()
+        decoded = strict_json_loads(payload.decode("utf-8"), source=args.input)
+    except (OSError, UnicodeError) as exc:
+        raise ArtifactError(f"cannot read JSON artifact {args.input}: {exc}") from exc
+    raw = exact_object(decoded, context="action expansion artifact")
+    summary = analyze(raw)
+    digest = hashlib.sha256(payload).hexdigest()
+    if args.win_audit:
+        rows = cast(list[dict[str, Any]], raw["rows"])
+        audit = _win_audit(summary, rows, args.win_audit)
+        audit["input_sha256"] = digest
+        print(strict_json_dumps(audit), end="")
+        return 0
+    summary["input_sha256"] = digest
     href = Path(os.path.relpath(args.output.resolve(), args.figure.resolve().parent)).as_posix()
     figure = render_svg(summary, result_href=href)
     args.output.parent.mkdir(parents=True, exist_ok=True)
